@@ -1,0 +1,218 @@
+name: Release Neovim .deb Packages
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Upstream Neovim tag to build ('stable' resolves latest release tag)
+        required: false
+        type: string
+        default: stable
+      force:
+        description: Rebuild and republish even if the release tag already exists
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: Build, verify, and upload dry-run artifacts without publishing a release
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    name: Check upstream release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      git_ref: ${{ steps.check.outputs.git_ref }}
+      should_build: ${{ steps.check.outputs.should_build }}
+      already_exists: ${{ steps.check.outputs.already_exists }}
+      dry_run: ${{ steps.check.outputs.dry_run }}
+      is_stable: ${{ steps.check.outputs.is_stable }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Determine whether a release build is needed
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_REF: ${{ inputs.ref || 'stable' }}
+          INPUT_FORCE: ${{ inputs.force || false }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          ./scripts/check-release-needed.sh \
+            --ref "$INPUT_REF" \
+            --repo "$TARGET_REPO" \
+            --force "$INPUT_FORCE" \
+            --dry-run "$INPUT_DRY_RUN"
+          if [[ "$INPUT_REF" == "stable" ]]; then
+            echo "is_stable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_stable=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: check-version
+    if: needs.check-version.outputs.should_build == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: blacksmith-8vcpu-ubuntu-2404
+          - arch: arm64
+            runner: blacksmith-8vcpu-ubuntu-2404-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ninja-build gettext cmake curl build-essential git file
+
+      - name: Clone and compile Neovim
+        env:
+          GIT_REF: ${{ needs.check-version.outputs.git_ref }}
+        run: |
+          git clone --depth 1 --branch "$GIT_REF" https://github.com/neovim/neovim.git neovim-src
+          make -C neovim-src CMAKE_BUILD_TYPE=Release
+
+      - name: Verify binary architecture
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: ./scripts/verify-binary.sh neovim-src/build/bin/nvim "$ARCH"
+
+      - name: Extract and verify Neovim version
+        id: version
+        env:
+          ARCH: ${{ matrix.arch }}
+          EXPECTED_VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          mkdir -p dist
+          ./scripts/extract-nvim-version.sh neovim-src/build/bin/nvim \
+            --expected-version "$EXPECTED_VERSION" \
+            --banner-out "dist/version-info-${ARCH}.txt"
+
+      - name: Package Debian archive
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/package-deb.sh neovim-src/build "$VERSION" "$ARCH" dist
+
+      - name: Verify and install-test Debian package
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/verify-deb.sh "dist/nvim-${VERSION}-linux-${ARCH}.deb" "$VERSION" "$ARCH" --install
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nvim-${{ matrix.arch }}
+          path: |
+            dist/nvim-*-linux-${{ matrix.arch }}.deb
+            dist/version-info-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: [check-version, build]
+    if: needs.check-version.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nvim-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify packages, compute checksums, and draft release notes
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          ./scripts/prepare-release.sh \
+            --dist-dir dist \
+            --version "$VERSION" \
+            --repo "$TARGET_REPO" \
+            --out-notes release-notes.md \
+            --version-info-file dist/version-info-amd64.txt
+
+      - name: Upload dry-run release bundle
+        if: needs.check-version.outputs.dry_run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dry-run-release-${{ needs.check-version.outputs.version }}
+          path: |
+            dist/*.deb
+            dist/SHA256SUMS
+            release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Print dry-run summary
+        if: needs.check-version.outputs.dry_run == 'true'
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          printf 'Dry run complete for %s; skipped publishing GitHub release.\n' "$VERSION"
+          cat dist/SHA256SUMS
+          printf '\n'
+          cat release-notes.md
+
+      - name: Publish GitHub release
+        if: needs.check-version.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+          IS_STABLE: ${{ needs.check-version.outputs.is_stable }}
+        run: |
+          assets=(
+            "dist/nvim-${VERSION}-linux-amd64.deb"
+            "dist/nvim-${VERSION}-linux-arm64.deb"
+            "dist/SHA256SUMS"
+          )
+          if gh release view "$VERSION" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            gh release upload "$VERSION" "${assets[@]}" --repo "$TARGET_REPO" --clobber
+            gh release edit "$VERSION" --repo "$TARGET_REPO" --title "Neovim ${VERSION}" --notes-file release-notes.md
+          else
+            latest_flag="--latest=false"
+            if [[ "$IS_STABLE" == "true" ]]; then
+              latest_flag="--latest"
+            fi
+            gh release create "$VERSION" "${assets[@]}" \
+              --repo "$TARGET_REPO" \
+              --title "Neovim ${VERSION}" \
+              --notes-file release-notes.md \
+              "$latest_flag"
+          fi
