@@ -1,0 +1,3 @@
+NVIM v0.13.0; echo injected
+Build type: Release
+LuaJIT 2.1.1795877850

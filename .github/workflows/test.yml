@@ -1,0 +1,40 @@
+name: Test Scripts & Workflows
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Shellcheck & fixture tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Ensure test tools are installed
+        run: |
+          need_install=false
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            need_install=true
+          fi
+          if ! python3 -c 'import yaml' >/dev/null 2>&1 && ! /usr/bin/python3 -c 'import yaml' >/dev/null 2>&1; then
+            need_install=true
+          fi
+          if [[ "$need_install" == "true" ]]; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends shellcheck python3-yaml
+          fi
+
+      - name: Run shellcheck
+        run: shellcheck scripts/*.sh tests/*.sh tests/fixtures/*.sh
+
+      - name: Run fixture-based test suite
+        run: ./tests/run-tests.sh
