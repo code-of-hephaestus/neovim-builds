@@ -30,7 +30,7 @@ concurrency:
 jobs:
   check-version:
     name: Check upstream release
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-8vcpu-ubuntu-2604
     timeout-minutes: 5
     permissions:
       contents: read
@@ -140,7 +140,7 @@ jobs:
     name: Publish release
     needs: [check-version, build]
     if: needs.check-version.outputs.should_build == 'true'
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-8vcpu-ubuntu-2604
     timeout-minutes: 10
     permissions:
       contents: write
